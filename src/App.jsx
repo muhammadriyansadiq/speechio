@@ -1,10 +1,7 @@
-import { useState, useRef, useEffect } from "react";
+import { useState, useRef, useEffect, useCallback } from "react";
 import { askGemini, modelName } from "./geminiService";
 import "./index.css";
 
-// ============================================================
-// SUGGESTION CHIPS - Pehle dikhne wale quick questions
-// ============================================================
 const SUGGESTIONS = [
   { emoji: "🏙️", text: "Pakistan ki capital kya hai?" },
   { emoji: "💻", text: "JavaScript kya hoti hai? Simple explain karo" },
@@ -12,78 +9,154 @@ const SUGGESTIONS = [
   { emoji: "😄", text: "Ek funny joke sunao" },
 ];
 
-// ============================================================
-// MAIN APP COMPONENT
-// ============================================================
 export default function App() {
-  // ---- STATE VARIABLES ----
-  // useState = React mein data store karne ka tarika
-  // Jab state change hoti hai, component re-render hota hai
-
   const [messages, setMessages] = useState([]);
-  // ^ messages = [{role: "user", text: "..."}, {role: "ai", text: "..."}]
-
   const [input, setInput] = useState("");
-  // ^ Input field ki value
-
   const [loading, setLoading] = useState(false);
-  // ^ true = AI soch raha hai (loading dots dikhao)
 
-  // ---- REFS ----
-  // useRef = DOM element ko directly pakadne ka tarika
-  const chatEndRef = useRef(null);     // Scroll ke liye
-  const textareaRef = useRef(null);    // Textarea resize ke liye
+  // ---- VOICE STATE ----
+  // isRecording = true hone par mic chal raha hai
+  const [isRecording, setIsRecording] = useState(false);
+  // voiceSupported = false hone par browser support nahi karta
+  const [voiceSupported] = useState(() => {
+    return "SpeechRecognition" in window || "webkitSpeechRecognition" in window;
+  });
 
-  // ---- SCROLL EFFECT ----
-  // Jab bhi naya message aaye, neeche scroll karo
+  // SpeechRecognition ka object yahan store hoga
+  // useRef use kiya taake re-render pe naya object na bane
+  const recognitionRef = useRef(null);
+  const chatEndRef = useRef(null);
+  const textareaRef = useRef(null);
+
+  // ============================================================
+  // VOICE SETUP - Component mount hone par ek baar chalega
+  // ============================================================
+  useEffect(() => {
+    // Browser se SpeechRecognition class uthao
+    // Chrome mein "webkitSpeechRecognition" hoti hai
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+
+    if (!SpeechRecognition) return; // Browser support nahi karta
+
+    // Naya recognition object banao
+    const recognition = new SpeechRecognition();
+
+    // Settings
+    recognition.lang = "en-US";         // Urdu/Roman Urdu samjhe (ya "en-US" bhi chalega)
+    recognition.continuous = true;       // Ek sentence ke baad bhi sunta rahe
+    recognition.interimResults = true;   // Incomplete words bhi dikhao (live preview)
+
+    // ---- EVENT: Jab koi result aata hai ----
+    recognition.onresult = (event) => {
+      let finalText = "";  // Confirmed text
+      let interimText = "";  // Abhi bol rahe hain
+
+      // Tamam results loop karo
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = event.results[i][0].transcript;
+        if (event.results[i].isFinal) {
+          finalText += transcript + " "; // Pakka text
+        } else {
+          interimText += transcript;     // Abhi chal raha hai
+        }
+      }
+
+      // Input mein add karo
+      // setInput ke andar prev use kiya taake pehle ka text na jaaye
+      if (finalText) {
+        setInput((prev) => prev + finalText);
+        // Textarea height update karo
+        setTimeout(() => {
+          if (textareaRef.current) {
+            textareaRef.current.style.height = "auto";
+            textareaRef.current.style.height = textareaRef.current.scrollHeight + "px";
+          }
+        }, 0);
+      }
+    };
+
+    // ---- EVENT: Koi error aaye ----
+    recognition.onerror = (event) => {
+      console.error("Voice error:", event.error);
+      setIsRecording(false);
+    };
+
+    // ---- EVENT: Jab recording khatam ho ----
+    recognition.onend = () => {
+      setIsRecording(false);
+    };
+
+    // Ref mein save karo
+    recognitionRef.current = recognition;
+
+    // Component unmount hone par cleanup
+    return () => {
+      recognition.abort();
+    };
+  }, []);
+
+  // ============================================================
+  // RECORDING START / STOP
+  // ============================================================
+  const toggleRecording = useCallback(() => {
+    if (!recognitionRef.current) return;
+
+    if (isRecording) {
+      // STOP: Recording band karo
+      recognitionRef.current.stop();
+      setIsRecording(false);
+    } else {
+      // START: Recording shuru karo
+      recognitionRef.current.start();
+      setIsRecording(true);
+    }
+  }, [isRecording]);
+
+  // ============================================================
+  // SCROLL
+  // ============================================================
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, loading]);
 
   // ============================================================
-  // SEND MESSAGE FUNCTION
+  // SEND MESSAGE
   // ============================================================
   async function sendMessage() {
     const text = input.trim();
-    if (!text || loading) return; // Khali ya already loading hai toh kuch mat karo
+    if (!text || loading) return;
 
-    // 1. User ka message add karo (UI immediately update ho)
+    // Agar recording chal rahi hai toh band karo
+    if (isRecording) {
+      recognitionRef.current?.stop();
+      setIsRecording(false);
+    }
+
     const newUserMsg = { role: "user", text };
     const updatedMessages = [...messages, newUserMsg];
     setMessages(updatedMessages);
     setInput("");
     setLoading(true);
-
-    // Textarea reset karo
     if (textareaRef.current) textareaRef.current.style.height = "auto";
 
     try {
-      // 2. History ko Gemini API ke format mein convert karo
-      // Gemini chahta hai: [{role: "user", parts: [{text: "..."}]}]
       const history = updatedMessages.map((m) => ({
         role: m.role === "user" ? "user" : "model",
         parts: [{ text: m.text }],
       }));
-
-      // 3. API call karo
       const aiReply = await askGemini(history);
-
-      // 4. AI ka jawab messages mein add karo
       setMessages((prev) => [...prev, { role: "ai", text: aiReply }]);
-
     } catch (error) {
-      // 5. Error hone par error message dikhao
       setMessages((prev) => [
         ...prev,
         { role: "ai", text: `⚠️ ${error.message}`, isError: true },
       ]);
     } finally {
-      // 6. Loading band karo (chahe success ho ya error)
       setLoading(false);
     }
   }
 
-  // Enter key handle karo
   function handleKeyDown(e) {
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -91,25 +164,23 @@ export default function App() {
     }
   }
 
-  // Textarea auto-resize
   function handleInput(e) {
     setInput(e.target.value);
     e.target.style.height = "auto";
     e.target.style.height = e.target.scrollHeight + "px";
   }
 
-  // Suggestion chip click
   function fillSuggestion(text) {
     setInput(text);
     textareaRef.current?.focus();
   }
 
   // ============================================================
-  // JSX - Yeh HTML jaisi syntax hai React mein
+  // JSX
   // ============================================================
   return (
     <>
-      {/* ---- HEADER ---- */}
+      {/* HEADER */}
       <header className="header">
         <div className="logo">
           <span className="logo-icon">✦</span>
@@ -118,10 +189,8 @@ export default function App() {
         <span className="model-badge">⚡ {modelName}</span>
       </header>
 
-      {/* ---- CHAT AREA ---- */}
+      {/* CHAT AREA */}
       <main className="chat-area">
-
-        {/* Agar koi message nahi toh Welcome Screen dikhao */}
         {messages.length === 0 && (
           <div className="welcome">
             <div className="welcome-emoji">🤖</div>
@@ -129,11 +198,7 @@ export default function App() {
             <p>Koi bhi sawaal poochein — main jawab deta hoon!</p>
             <div className="chips">
               {SUGGESTIONS.map((s) => (
-                <button
-                  key={s.text}
-                  className="chip"
-                  onClick={() => fillSuggestion(s.text)}
-                >
+                <button key={s.text} className="chip" onClick={() => fillSuggestion(s.text)}>
                   {s.emoji} {s.text}
                 </button>
               ))}
@@ -141,75 +206,99 @@ export default function App() {
           </div>
         )}
 
-        {/* Messages list */}
         {messages.length > 0 && (
           <div className="messages">
             {messages.map((msg, i) => (
               <MessageRow key={i} msg={msg} />
             ))}
-
-            {/* Loading dots - AI soch raha hai */}
             {loading && (
               <div className="msg-row ai">
                 <div className="avatar">🤖</div>
                 <div className="bubble">
                   <div className="typing">
-                    <div className="dot" />
-                    <div className="dot" />
-                    <div className="dot" />
+                    <div className="dot" /><div className="dot" /><div className="dot" />
                   </div>
                 </div>
               </div>
             )}
           </div>
         )}
-
-        {/* Scroll anchor - neeche le jaane ke liye */}
         <div ref={chatEndRef} />
       </main>
 
-      {/* ---- INPUT AREA ---- */}
+      {/* INPUT AREA */}
       <footer className="input-area">
         <div className="input-box">
+
+          {/* VOICE BUTTON - Mic icon */}
+          {voiceSupported && (
+            <button
+              className={`mic-btn ${isRecording ? "recording" : ""}`}
+              onClick={toggleRecording}
+              title={isRecording ? "Stop Recording" : "Start Voice Input"}
+            >
+              {isRecording ? (
+                /* Stop icon - jab recording chal rahi ho */
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor">
+                  <rect x="6" y="6" width="12" height="12" rx="2" />
+                </svg>
+              ) : (
+                /* Mic icon - jab recording nahi chal rahi */
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z" />
+                  <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                  <line x1="12" y1="19" x2="12" y2="23" />
+                  <line x1="8" y1="23" x2="16" y2="23" />
+                </svg>
+              )}
+            </button>
+          )}
+
           <textarea
             ref={textareaRef}
             value={input}
             onChange={handleInput}
             onKeyDown={handleKeyDown}
-            placeholder="Koi bhi sawaal poochein... (Enter = Send)"
+            placeholder={
+              isRecording
+                ? "🔴 Bol rahe hain... (Stop ke liye mic dobara dabayein)"
+                : "Koi bhi sawaal poochein... (Enter = Send)"
+            }
             rows={1}
           />
+
           <button
             className="send-btn"
             onClick={sendMessage}
             disabled={loading || !input.trim()}
           >
-            {/* Send icon */}
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none">
-              <path d="M22 2L11 13" stroke="white" strokeWidth="2" strokeLinecap="round"/>
-              <path d="M22 2L15 22L11 13L2 9L22 2Z" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"/>
+              <path d="M22 2L11 13" stroke="white" strokeWidth="2" strokeLinecap="round" />
+              <path d="M22 2L15 22L11 13L2 9L22 2Z" stroke="white" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
           </button>
         </div>
-        <p className="footer-note">⚡ {modelName} · Cheapest Gemini Model</p>
+
+        {/* Recording status */}
+        {isRecording && (
+          <div className="recording-status">
+            <span className="rec-dot" />
+            Recording chal rahi hai... — Ruk jaane ke liye Stop dabayein
+          </div>
+        )}
+
+        <p className="footer-note">⚡ {modelName} · Voice input available</p>
       </footer>
     </>
   );
 }
 
-// ============================================================
-// MESSAGE ROW COMPONENT - Ek message row
-// Separate component banaya taake code clean rahe
-// ============================================================
 function MessageRow({ msg }) {
   const isUser = msg.role === "user";
-
   return (
     <div className={`msg-row ${isUser ? "user" : "ai"}`}>
       <div className="avatar">{isUser ? "👤" : "🤖"}</div>
-      <div className={`bubble ${msg.isError ? "error" : ""}`}>
-        {msg.text}
-      </div>
+      <div className={`bubble ${msg.isError ? "error" : ""}`}>{msg.text}</div>
     </div>
   );
 }
