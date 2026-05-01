@@ -1,0 +1,11 @@
+# Dependencies
+node_modules/
+dist/
+
+# Environment variables - KABHI bhi git pe mat daalein!
+.env
+.env.local
+.env.production
+
+# Logs
+*.log
